@@ -116,6 +116,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
+  _initialize_hyundai_radar_210(CP, CP_SP, params_dict)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
 
@@ -166,6 +167,18 @@ def _initialize_radar_tracks(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
     if CP.flags & HyundaiFlags.MANDO_RADAR and (CP.radarUnavailable or CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC):
       tracks_enabled = hyundai_enable_radar_tracks(can_recv, can_send, bus=0, addr=0x7d0)
       CP.radarUnavailable = not tracks_enabled
+
+
+def _initialize_hyundai_radar_210(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # CAN/CAN FD blended front radar tracks (0x210-0x21F): detected at fingerprinting, used only when HyundaiRadarTracks is on.
+  # With them on, radarUnavailable is False, which also turns on the jerk-limited longitudinal integrator.
+  if CP.brand != 'hyundai' or not CP_SP.flags & HyundaiFlagsSP.RADAR_210_21F:
+    return
+
+  if int(params_dict.get("HyundaiRadarTracks", 0)) == 1:
+    CP.radarUnavailable = False
+  else:
+    CP_SP.flags &= ~HyundaiFlagsSP.RADAR_210_21F.value
 
 
 def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:

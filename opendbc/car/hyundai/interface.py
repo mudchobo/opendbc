@@ -1,7 +1,7 @@
 from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, HyundaiSafetyFlags
-from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR
+from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR, has_radar_210_21f
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.hyundai.carcontroller import CarController
@@ -88,9 +88,13 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
 
     else:
+      cam_can = CanBus(None, fingerprint).CAM
+      lka_steering = 0x50 in fingerprint[cam_can] or 0x110 in fingerprint[cam_can]
+      CAN = CanBus(None, fingerprint, lka_steering)
       # Shared configuration for non CAN-FD cars
       ret.alphaLongitudinalAvailable = not (ret.flags & (HyundaiFlags.LEGACY | HyundaiFlags.UNSUPPORTED_LONGITUDINAL))
-      if 0x58b in fingerprint[0]:
+      bsm_bus = CAN.ECAN if ret.flags & HyundaiFlags.CAN_CANFD_BLENDED else 0
+      if 0x58b in fingerprint[bsm_bus]:
         ret.flags |= HyundaiFlags.HAS_BSM.value
 
       # Send LFA message on cars with HDA
@@ -105,13 +109,23 @@ class CarInterface(CarInterfaceBase):
         # these cars require a special panda safety mode due to missing counters and checksums in the messages
         ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hyundaiLegacy)]
       else:
-        ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hyundai, 0)]
+        cfgs = [get_safety_config(structs.CarParams.SafetyModel.hyundai, 0)]
+        if CAN.ECAN >= 4:
+          cfgs.insert(0, get_safety_config(structs.CarParams.SafetyModel.noOutput))
+        ret.safetyConfigs = cfgs
 
       if ret.flags & HyundaiFlags.CAMERA_SCC:
         ret.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
 
+      if ret.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CAN_CANFD_BLENDED.value
+
+      # CAN/CAN FD blended cars are always LKA steering (our LKAS message is relayed by the ADAS ECU)
+      if lka_steering or ret.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+        ret.flags |= HyundaiFlags.CANFD_LKA_STEER_MSG.value
+
       # These cars have the LFA button on the steering wheel
-      if 0x391 in fingerprint[0]:
+      if 0x391 in fingerprint[0] or ret.flags & HyundaiFlags.CAN_CANFD_BLENDED:
         ret.flags |= HyundaiFlags.HAS_LDA_BUTTON.value
 
     # Common lateral control setup
@@ -172,7 +186,7 @@ class CarInterface(CarInterfaceBase):
 
     if not stock_cp.flags & HyundaiFlags.CANFD:
       # TODO-SP: add route with ESCC message for process replay
-      if ESCC_MSG in fingerprint[0]:
+      if ESCC_MSG in fingerprint[CAN.ECAN]:
         ret.flags |= HyundaiFlagsSP.ENHANCED_SCC.value
 
     if ret.flags & HyundaiFlagsSP.ENHANCED_SCC:
@@ -200,11 +214,15 @@ class CarInterface(CarInterfaceBase):
         stock_cp.minSteerSpeed = 0.0
         stock_cp.flags &= ~HyundaiFlags.MIN_STEER_32_MPH.value
 
-      if 0x544 in fingerprint[0]:
+      if 0x544 in fingerprint[0] or stock_cp.flags & HyundaiFlags.CAN_CANFD_BLENDED:
         ret.flags |= HyundaiFlagsSP.SPEED_LIMIT_AVAILABLE.value
 
-      if 0x53E in fingerprint[2]:
+      if 0x53E in fingerprint[2] or stock_cp.flags & HyundaiFlags.CAN_CANFD_BLENDED:
         ret.flags |= HyundaiFlagsSP.HAS_LKAS12.value
+
+    # CAN/CAN FD blended front radar tracks on A-CAN. Only detected here; HyundaiRadarTracks turns them on
+    if stock_cp.flags & HyundaiFlags.CAN_CANFD_BLENDED and has_radar_210_21f(fingerprint[CanBus(stock_cp).ACAN]):
+      ret.flags |= HyundaiFlagsSP.RADAR_210_21F.value
 
     if ret.flags & HyundaiFlagsSP.CCNC and not lka_steering:
       ret.safetyParam |= HyundaiSafetyFlagsSP.CCNC
@@ -250,7 +268,7 @@ class CarInterface(CarInterfaceBase):
 
     if CP.openpilotLongitudinalControl and not ((CP.flags & (HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.CAMERA_SCC)) or
                                                 (CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC)):
-      addr, bus = 0x7d0, CanBus(CP).ECAN if CP.flags & HyundaiFlags.CANFD else 0
+      addr, bus = 0x7d0, CanBus(CP).ECAN if CP.flags & (HyundaiFlags.CANFD | HyundaiFlags.CAN_CANFD_BLENDED) else 0
       if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG.value:
         addr, bus = 0x730, CanBus(CP).ECAN
       disable_ecu(can_recv, can_send, bus=bus, addr=addr, com_cont_req=communication_control)
