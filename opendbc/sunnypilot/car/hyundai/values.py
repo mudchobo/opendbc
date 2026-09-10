@@ -33,3 +33,4 @@ class HyundaiFlagsSP(IntFlag):
   SPEED_LIMIT_AVAILABLE = 2 ** 9  # platforms with speed limit data available
   HAS_LKAS12 = 2 ** 10
   CCNC = 2 ** 11
+  RADAR_210_21F = 2 ** 12  # CAN/CAN FD blended front radar tracks 0x210-0x21F in use (seen on A-CAN and HyundaiRadarTracks on)
