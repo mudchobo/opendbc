@@ -9,13 +9,25 @@ import numpy as np
 from dataclasses import dataclass
 
 from opendbc.car import structs, DT_CTRL
-from opendbc.car.hyundai.values import CarControllerParams
+from opendbc.car.hyundai.values import CarControllerParams, HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import get_car_config, jerk_limited_integrator
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 MIN_JERK = 0.5
+
+# Lead-departure StopReq pre-release (CAN/CAN FD blended).
+# Once StopReq goes 1 -> 0, the ESC keeps the car braked for about 1.5 s (1.2-1.9 s logged) before it lets it roll,
+# whatever acceleration is requested (seen on a Palisade 2023 HDA II, with openpilot and carrot alike, and still
+# about 1 s with the driver on the gas). Dropping StopReq only when the planner releases puts all of that after the decision to go.
+# When the radar lead in front pulls away while we are held at standstill, drop StopReq early and keep a brake
+# request instead, so the ESC is already releasing by the time the planner lets go.
+PRE_RELEASE_V_LEAD = 0.3       # m/s, lead speed that counts as pulling away
+PRE_RELEASE_V_LEAD_STOP = 0.1  # m/s, below this the lead has stopped again
+PRE_RELEASE_D_GROWTH = 0.15    # m, gap growth since the closest point of this stop
+PRE_RELEASE_ACCEL = -1.0       # m/s^2, brake request that holds the car while StopReq is off
+PRE_RELEASE_MAX_TIME = 2.0     # s, latch StopReq again if the planner has not released by then
 
 
 @dataclass
@@ -52,9 +64,18 @@ class LongitudinalController:
     self.comfort_band_lower = 0.0
     self.stopping = False
 
+    self.pre_release = False
+    self.pre_release_frames = 0
+    self.pre_release_spent = False
+    self.stop_lead_d_min = float('inf')
+
   @property
   def enabled(self) -> bool:
     return bool(self.CP_SP.flags & (HyundaiFlagsSP.LONG_TUNING_DYNAMIC | HyundaiFlagsSP.LONG_TUNING_PREDICTIVE))
+
+  @property
+  def pre_release_allowed(self) -> bool:
+    return bool(self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED)
 
   def get_stopping_state(self, actuators: structs.CarControl.Actuators) -> None:
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -81,6 +102,45 @@ class LongitudinalController:
       self.stopping = True
 
     self.stopping_count += 1
+
+  def _reset_pre_release(self) -> None:
+    self.pre_release = False
+    self.pre_release_frames = 0
+    self.pre_release_spent = False
+    self.stop_lead_d_min = float('inf')
+
+  def update_pre_release(self, CC: structs.CarControl, CS, lead: structs.LeadData | None) -> None:
+    """Drop StopReq early when the radar lead pulls away while we are held at standstill.
+
+    Runs after get_stopping_state and overrides self.stopping (StopReq) while active. Ends when the planner
+    releases, and is given up once per stop if the lead stops again, is lost, or the planner has not
+    released within PRE_RELEASE_MAX_TIME; the normal latched hold then takes over.
+    """
+    held = (self.pre_release_allowed and CC.longActive and
+            CC.actuators.longControlState == LongCtrlState.stopping and CS.out.standstill)
+    if not held:
+      if self.pre_release and CC.longActive and CC.actuators.longControlState == LongCtrlState.pid:
+        # the planner released while StopReq was already off: climb from zero, as from a latched hold
+        self.accel_last = max(self.accel_last, 0.0)
+      self._reset_pre_release()
+      return
+
+    lead_ok = lead is not None and lead.status and lead.radar
+    self.stop_lead_d_min = min(self.stop_lead_d_min, lead.dRel) if lead_ok else float('inf')
+
+    if self.pre_release:
+      self.pre_release_frames += 1
+      timed_out = self.pre_release_frames * DT_CTRL * 5 > PRE_RELEASE_MAX_TIME
+      if not lead_ok or lead.vLead < PRE_RELEASE_V_LEAD_STOP or timed_out:
+        self.pre_release = False
+        self.pre_release_spent = True
+    elif (not self.pre_release_spent and lead_ok and lead.vLead > PRE_RELEASE_V_LEAD and
+          lead.dRel - self.stop_lead_d_min > PRE_RELEASE_D_GROWTH):
+      self.pre_release = True
+      self.pre_release_frames = 0
+
+    if self.pre_release:
+      self.stopping = False
 
   def _calculate_speed_based_jerk_limits(self, velocity: float, long_control_state: LongCtrlState) -> tuple[float, float]:
     """Calculate jerk limits based on vehicle speed according to ISO 15622:2018.
@@ -182,6 +242,8 @@ class LongitudinalController:
     if not self.enabled:
       self.desired_accel = self.accel_cmd
       self.actual_accel = self.accel_cmd
+      if self.pre_release:
+        self.desired_accel = self.actual_accel = min(self.accel_cmd, PRE_RELEASE_ACCEL)
       return
 
     # Reset acceleration when control is inactive
@@ -189,6 +251,14 @@ class LongitudinalController:
       self.desired_accel = 0.0
       self.actual_accel = 0.0
       self.accel_last = 0.0
+      return
+
+    # StopReq is off ahead of the planner's release: hold with a brake request instead. A step is fine at a
+    # standstill, and the request must be there in the same frame StopReq drops.
+    if self.pre_release:
+      self.desired_accel = PRE_RELEASE_ACCEL
+      self.actual_accel = PRE_RELEASE_ACCEL
+      self.accel_last = self.actual_accel
       return
 
     # Force zero acceleration during stopping
@@ -240,7 +310,7 @@ class LongitudinalController:
       stopping=self.stopping,
     )
 
-  def update_longitudinal(self, CC: structs.CarControl, CS) -> None:
+  def update_longitudinal(self, CC: structs.CarControl, CS, lead: structs.LeadData | None = None) -> None:
     """Update longitudinal control calculations.
 
     This is the main entry point called externally.
@@ -248,6 +318,7 @@ class LongitudinalController:
     Args:
         CC: Car control signals including actuators
         CS: Car state information
+        lead: radarState.leadOne as forwarded in CarControlSP, for the StopReq pre-release
     """
 
     actuators = CC.actuators
@@ -255,6 +326,7 @@ class LongitudinalController:
     self.accel_cmd = CC.actuators.accel
 
     self.get_stopping_state(actuators)
+    self.update_pre_release(CC, CS, lead)
     self.calculate_jerk(CC, CS, long_control_state)
     self.calculate_accel(CC)
     self.calculate_comfort_band(CC, CS)
