@@ -4,12 +4,12 @@
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/hyundai_common.h"
 
-#define HYUNDAI_LIMITS(steer, rate_up, rate_down) { \
+#define HYUNDAI_LIMITS(steer, rate_up, rate_down, drv_trq_allowance) { \
   .max_torque = (steer), \
   .max_rate_up = (rate_up), \
   .max_rate_down = (rate_down), \
   .max_rt_delta = 112, \
-  .driver_torque_allowance = 50, \
+  .driver_torque_allowance = (drv_trq_allowance), \
   .driver_torque_multiplier = 2, \
   .type = TorqueDriverLimited, \
    /* the EPS faults when the steering angle is above a certain threshold for too long. to prevent this, */ \
@@ -54,6 +54,20 @@ static const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
   {.msg = {{0x386, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},           \
   {.msg = {{0x394, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},           \
 
+// CAN/CAN FD blended cars: the classic CAN powertrain bus sits behind a second panda, so it shows up on bus 1
+#define HYUNDAI_CAN_CANFD_BLENDED_RX_CHECKS                                                                                            \
+  {.msg = {{0x260, 1, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true},                                                         \
+           {0x371, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }}},                  \
+  {.msg = {{0x251, 1, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},            \
+  {.msg = {{0x4F1, 1, 4, 50U, .ignore_checksum = true, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                \
+  {.msg = {{0x386, 1, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                                         \
+  {.msg = {{0x394, 1, 8, 50U, .max_counter = 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                                          \
+  {.msg = {{0x391, 1, 8, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .frequency = 50U}, { 0 }, { 0 }}}, \
+
+// SCC12 on blended cars carries a CAN FD style CRC in byte 0, which isn't checked
+#define HYUNDAI_CAN_CANFD_BLENDED_SCC12_ADDR_CHECK                                                                                    \
+  {.msg = {{0x421, 1, 8, 50U, .ignore_checksum = true, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},                \
+
 #define HYUNDAI_SCC11_ADDR_CHECK(scc_bus)                                                                                                         \
   {.msg = {{0x420, (scc_bus), 8, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .frequency = 50U}, { 0 }, { 0 }}}, \
 
@@ -88,7 +102,7 @@ static uint8_t hyundai_get_counter(const CANPacket_t *msg) {
     cnt = (msg->data[1] >> 5) & 0x7U;
   }
   if (msg->addr == 0x421U) {
-    cnt = msg->data[7] & 0xFU;
+    cnt = safety_setup.hyundai_can_canfd_blended ? ((msg->data[1] >> 4) & 0xFU) : (msg->data[7] & 0xFU);
   }
   if (msg->addr == 0x4F1U) {
     cnt = (msg->data[3] >> 4) & 0xFU;
@@ -108,7 +122,7 @@ static uint32_t hyundai_get_checksum(const CANPacket_t *msg) {
     chksum = msg->data[6] & 0xFU;
   }
   if (msg->addr == 0x421U) {
-    chksum = msg->data[7] >> 4;
+    chksum = safety_setup.hyundai_can_canfd_blended ? msg->data[0] : (msg->data[7] >> 4);
   }
   return chksum;
 }
@@ -126,6 +140,8 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
       }
     }
     chksum = (chksum ^ 9U) & 15U;
+  } else if (safety_setup.hyundai_can_canfd_blended && (msg->addr == 0x421U)) {
+    chksum = (uint8_t)(hyundai_common_canfd_compute_checksum(msg) & 0xFFU);
   } else {
     // sum of nibbles
     for (int i = 0; i < 8; i++) {
@@ -145,72 +161,83 @@ static uint32_t hyundai_compute_checksum(const CANPacket_t *msg) {
 }
 
 static void hyundai_rx_hook(const CANPacket_t *msg) {
-  // SCC12 is on bus 2 for camera-based SCC cars, bus 0 on all others
-  if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x421U, safety_setup.hyundai_camera_scc ? 2U : 0U)) {
-    // 2 bits: 13-14
-    bool cruise_engaged = ((GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U) != 0U;
-    hyundai_common_cruise_state_check(cruise_engaged);
+  // the CAN side of a CAN/CAN FD blended car sits behind a second panda, so everything shifts one bus up
+  const unsigned int pt_bus = safety_setup.hyundai_can_canfd_blended ? 1U : 0U;
+  const unsigned int scc_bus = safety_setup.hyundai_camera_scc ? 2U : pt_bus;
+
+  // SCC12 is on bus 2 for camera-based SCC cars, bus 1 on blended cars, bus 0 on all others
+  if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x421U, scc_bus)) {
+    if (safety_setup.hyundai_can_canfd_blended) {
+      // ACCMode moved to bits 28-29 and MainMode_ACC to bit 27
+      bool cruise_engaged = ((msg->data[3] >> 4) & 0x3U) != 0U;
+      hyundai_common_cruise_state_check(cruise_engaged);
+      safety.acc_main_on = GET_BIT(msg, 27U);
+    } else {
+      // 2 bits: 13-14
+      bool cruise_engaged = ((GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U) != 0U;
+      hyundai_common_cruise_state_check(cruise_engaged);
+    }
   }
 
-  if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x420U, safety_setup.hyundai_camera_scc ? 2U : 0U)) {
+  if (!safety_setup.hyundai_longitudinal && !safety_setup.hyundai_can_canfd_blended && msg_matches(msg, 0x420U, scc_bus)) {
     safety.acc_main_on = GET_BIT(msg, 0U);
   }
 
-  if (msg_matches(msg, 0x251U, 0U)) {
+  if (msg_matches(msg, 0x251U, pt_bus)) {
     int torque_driver_new = from_offset(GET_BYTES_LE(msg, 0, 2) & 0x7ffU, 1024);
     // update array of samples
     update_sample(&safety.torque_driver, torque_driver_new);
   }
 
-  if (msg_matches(msg, 0x391U, 0U)) {
+  if (msg_matches(msg, 0x391U, pt_bus)) {
     safety.mads_button_press = GET_BIT(msg, 4U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
   }
 
   // ACC steering wheel buttons
-  if (msg_matches(msg, 0x4F1U, 0U)) {
+  if (msg_matches(msg, 0x4F1U, pt_bus)) {
     uint8_t cruise_button = msg->data[0] & 0x7U;
     bool main_button = GET_BIT(msg, 3U);
     hyundai_common_cruise_buttons_check(cruise_button, main_button);
   }
 
   // gas press, different for EV, hybrid, and ICE models
-  if (msg_matches(msg, 0x371U, 0U) && safety_setup.hyundai_ev_gas_signal) {
+  if (msg_matches(msg, 0x371U, pt_bus) && safety_setup.hyundai_ev_gas_signal) {
     // Accel_Pedal_Pos: bit 7 of byte 3 and bits 0-6 of byte 4
     safety.gas_pressed = ((msg->data[3] >> 7) | (msg->data[4] & 0x7FU)) != 0U;
-  } else if (msg_matches(msg, 0x371U, 0U) && safety_setup.hyundai_hybrid_gas_signal) {
+  } else if (msg_matches(msg, 0x371U, pt_bus) && safety_setup.hyundai_hybrid_gas_signal) {
     safety.gas_pressed = msg->data[7] != 0U;
-  } else if (safety_setup.hyundai_fcev_gas_signal && msg_matches(msg, 0x91U, 0U)) {
+  } else if (safety_setup.hyundai_fcev_gas_signal && msg_matches(msg, 0x91U, pt_bus)) {
     safety.gas_pressed = msg->data[6] != 0U;
-  } else if (msg_matches(msg, 0x260U, 0U) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
+  } else if (msg_matches(msg, 0x260U, pt_bus) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
     safety.gas_pressed = (msg->data[7] >> 6) != 0U;
   } else {
     // not a gas message for this platform
   }
 
   // sample wheel speed, averaging opposite corners
-  if (msg_matches(msg, 0x386U, 0U)) {
+  if (msg_matches(msg, 0x386U, pt_bus)) {
     uint32_t front_left_speed = GET_BYTES_LE(msg, 0, 2) & 0x3FFFU;
     uint32_t rear_right_speed = GET_BYTES_LE(msg, 6, 2) & 0x3FFFU;
     safety.vehicle_moving = (front_left_speed > HYUNDAI_STANDSTILL_THRSLD) || (rear_right_speed > HYUNDAI_STANDSTILL_THRSLD);
   }
 
-  if (msg_matches(msg, 0x394U, 0U)) {
+  if (msg_matches(msg, 0x394U, pt_bus)) {
     safety.brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
   }
 
-  if (msg_matches(msg, 0x592U, 0U)) {
+  if (msg_matches(msg, 0x592U, pt_bus)) {
     safety.acc_main_on = GET_BIT(msg, 34U);
     bool cruise_engaged = GET_BIT(msg, 35U);
     hyundai_common_cruise_state_check(cruise_engaged);
   }
 
-  if (msg_matches(msg, 0x595U, 0U)) {
+  if (msg_matches(msg, 0x595U, pt_bus)) {
     safety.acc_main_on = GET_BIT(msg, 50U);
     bool cruise_engaged = GET_BIT(msg, 51U);
     hyundai_common_cruise_state_check(cruise_engaged);
   }
 
-  if (msg_matches(msg, 0x260U, 0U) && safety_setup.hyundai_non_scc && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
+  if (msg_matches(msg, 0x260U, pt_bus) && safety_setup.hyundai_non_scc && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
     safety.acc_main_on = GET_BIT(msg, 25U);
     bool cruise_engaged = GET_BIT(msg, 26U);
     hyundai_common_cruise_state_check(cruise_engaged);
@@ -220,14 +247,15 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
 }
 
 static bool hyundai_tx_hook(const CANPacket_t *msg) {
-  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(384, 3, 7);
-  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(270, 2, 3);
-  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT_2 = HYUNDAI_LIMITS(170, 2, 3);
+  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(384, 3, 7, 50);
+  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(270, 2, 3, 50);
+  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT_2 = HYUNDAI_LIMITS(170, 2, 3, 50);
+  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_CAN_CANFD_BLENDED = HYUNDAI_LIMITS(384, 2, 3, 250);
 
   bool tx = true;
 
   // FCA11: Block any potential actuation
-  if (msg->addr == 0x38DU) {
+  if ((msg->addr == 0x38DU) && !safety_setup.hyundai_can_canfd_blended) {
     uint8_t CR_VSM_DecCmd = msg->data[1];
     bool FCA_CmdAct = GET_BIT(msg, 20U);
     bool CF_VSM_DecCmdAct = GET_BIT(msg, 31U);
@@ -237,19 +265,39 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  if (msg->addr == 0x420U) {
+  if ((msg->addr == 0x421U) && safety_setup.hyundai_can_canfd_blended) {
+    safety.hyundai_acc_main_on_tx = GET_BIT(msg, 27U);
+    hyundai_common_acc_main_on_sync();
+  }
+
+  if ((msg->addr == 0x420U) && !safety_setup.hyundai_can_canfd_blended) {
     safety.hyundai_acc_main_on_tx = GET_BIT(msg, 0U);
     hyundai_common_acc_main_on_sync();
   }
 
-  // ACCEL: safety check
-  if (msg->addr == 0x421U) {
-    int desired_accel_raw = from_offset(GET_BYTES_LE(msg, 3, 2) & 0x7FFU, 1023);
-    int desired_accel_val = from_offset(GET_BYTES_LE(msg, 4, 2) >> 5, 1023);
+  // ACCEL: safety check, SCC11 on blended cars and SCC12 on all others
+  const uint32_t accel_addr = safety_setup.hyundai_can_canfd_blended ? 0x420U : 0x421U;
+  if (msg->addr == accel_addr) {
+    int desired_accel_raw;
+    int desired_accel_val;
+    uint8_t aeb_decel_cmd;
+    bool aeb_req;
+    bool aeb_stop_req;
 
-    uint8_t aeb_decel_cmd = msg->data[2];
-    bool aeb_req = GET_BIT(msg, 54U);
-    bool aeb_stop_req = GET_BIT(msg, 55U);
+    if (safety_setup.hyundai_can_canfd_blended) {
+      // SCC11 aReqRaw/aReqValue, AEB is handled by the stock radar
+      desired_accel_raw = from_offset((GET_BYTES_LE(msg, 3, 2) >> 3) & 0x7FFU, 1023);
+      desired_accel_val = from_offset(GET_BYTES_LE(msg, 2, 2) & 0x7FFU, 1023);
+      aeb_decel_cmd = 0U;
+      aeb_req = false;
+      aeb_stop_req = false;
+    } else {
+      desired_accel_raw = from_offset(GET_BYTES_LE(msg, 3, 2) & 0x7FFU, 1023);
+      desired_accel_val = from_offset(GET_BYTES_LE(msg, 4, 2) >> 5, 1023);
+      aeb_decel_cmd = msg->data[2];
+      aeb_req = GET_BIT(msg, 54U);
+      aeb_stop_req = GET_BIT(msg, 55U);
+    }
 
     const bool raw_violation = longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
     const bool val_violation = longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
@@ -264,7 +312,7 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
   }
 
   // LKA STEER: safety check
-  if (msg->addr == 0x340U) {
+  if ((msg->addr == 0x340U) && !safety_setup.hyundai_can_canfd_blended) {
     int desired_torque = from_offset((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7ffU, 1024);
     bool steer_req = GET_BIT(msg, 27U);
 
@@ -276,8 +324,18 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // LKA STEER on blended cars, sent on the CAN FD side
+  if ((msg->addr == 0x50U) && safety_setup.hyundai_can_canfd_blended) {
+    int desired_torque = from_offset((GET_BYTES_LE(msg, 5, 2) >> 1) & 0x7FFU, 1024);
+    bool steer_req = GET_BIT(msg, 52U);
+
+    if (steer_torque_cmd_checks(desired_torque, steer_req, HYUNDAI_STEERING_LIMITS_CAN_CANFD_BLENDED)) {
+      tx = false;
+    }
+  }
+
   // UDS: Only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on diagnostics address
-  if (msg->addr == 0x7D0U) {
+  if ((msg->addr == 0x7D0U) || (msg->addr == 0x730U)) {
     if (GET_BYTES_64_LE(msg, 0, 8) != 0x0000000000803E02ULL) {
       tx = false;
     }
@@ -314,6 +372,33 @@ static safety_config hyundai_init(uint16_t param) {
     HYUNDAI_LONG_COMMON_TX_MSGS(2)
   };
 
+  static const CanMsg HYUNDAI_CAN_CANFD_BLENDED_HDA2_TX_MSGS[] = {
+    {0x50, 0, 16, .check_relay = true},
+    {0x4F1, 1, 4, .check_relay = false},
+    {0x2A4, 0, 24, .check_relay = true},
+  };
+
+  static const CanMsg HYUNDAI_CAN_CANFD_BLENDED_HDA2_LONG_TX_MSGS[] = {
+    {0x50, 0, 16, .check_relay = true},
+    {0x4F1, 1, 4, .check_relay = false},
+    {0x2A4, 0, 24, .check_relay = true},
+    {0x51, 0, 32, .check_relay = false},
+    {0x730, 1, 8, .check_relay = false},
+    {0x340, 1, 8, .check_relay = false},
+    {0x485, 1, 8, .check_relay = false},
+    {0x420, 1, 8, .check_relay = false},
+    {0x421, 1, 8, .check_relay = false},
+    {0x389, 1, 8, .check_relay = false},
+    {0x38D, 1, 8, .check_relay = false},
+    {0x363, 1, 8, .check_relay = false},
+    {0x398, 1, 8, .check_relay = false},
+    {0x399, 1, 8, .check_relay = false},
+    {0x39a, 1, 8, .check_relay = false},
+    {0x39b, 1, 8, .check_relay = false},
+    {0x39c, 1, 8, .check_relay = false},
+    {0x43a, 1, 8, .check_relay = false},
+  };
+
   static const CanMsg HYUNDAI_LONG_ESCC_TX_MSGS[] = {
     HYUNDAI_LONG_COMMON_TX_MSGS(0)
   };
@@ -348,12 +433,18 @@ static safety_config hyundai_init(uint16_t param) {
       HYUNDAI_LDA_BUTTON_ADDR_CHECK
     };
 
+    static const RxCheck hyundai_can_canfd_blended_hda2_long_rx_checks[] = {
+      HYUNDAI_CAN_CANFD_BLENDED_RX_CHECKS
+    };
+
     if (safety_setup.hyundai_fcev_gas_signal) {
       if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_fcev_lda_button_long_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_fcev_long_rx_checks, ret);
       }
+    } else if (safety_setup.hyundai_can_canfd_blended) {
+      SET_RX_CHECKS(hyundai_can_canfd_blended_hda2_long_rx_checks, ret);
     } else {
       if (safety_setup.hyundai_has_lda_button) {
         SET_RX_CHECKS(hyundai_lda_button_long_rx_checks, ret);
@@ -365,6 +456,8 @@ static safety_config hyundai_init(uint16_t param) {
       SET_TX_MSGS(HYUNDAI_LONG_ESCC_TX_MSGS, ret);
     } else if (safety_setup.hyundai_camera_scc) {
       SET_TX_MSGS(HYUNDAI_CAMERA_SCC_LONG_TX_MSGS, ret);
+    } else if (safety_setup.hyundai_can_canfd_blended) {
+      SET_TX_MSGS(HYUNDAI_CAN_CANFD_BLENDED_HDA2_LONG_TX_MSGS, ret);
     } else {
       SET_TX_MSGS(HYUNDAI_LONG_TX_MSGS, ret);
     }
@@ -378,6 +471,13 @@ static safety_config hyundai_init(uint16_t param) {
     };
 
     ret = BUILD_SAFETY_CFG(hyundai_cam_scc_rx_checks, HYUNDAI_CAMERA_SCC_TX_MSGS);
+  } else if (safety_setup.hyundai_can_canfd_blended) {
+    static const RxCheck hyundai_can_canfd_blended_hda2_rx_checks[] = {
+      HYUNDAI_CAN_CANFD_BLENDED_RX_CHECKS
+      HYUNDAI_CAN_CANFD_BLENDED_SCC12_ADDR_CHECK
+    };
+
+    ret = BUILD_SAFETY_CFG(hyundai_can_canfd_blended_hda2_rx_checks, HYUNDAI_CAN_CANFD_BLENDED_HDA2_TX_MSGS);
   } else {
     static const RxCheck hyundai_rx_checks[] = {
        HYUNDAI_COMMON_RX_CHECKS

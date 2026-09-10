@@ -14,6 +14,7 @@ from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC
 from opendbc.sunnypilot.car.hyundai.ccnc import ccnc_hud_enabled
 from opendbc.sunnypilot.car.hyundai.adas_drv_interceptor import AdasDrvInterceptorCarState, OffsetCANParser
+from opendbc.sunnypilot.car.hyundai.navi_camera import NaviCamera
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
 
@@ -30,6 +31,7 @@ class CarStateExt(AdasDrvInterceptorCarState):
     self.msg_162 = {}
     self.mdps = {}
     self.cruise_buttons_msg = {}
+    self.navi_camera = NaviCamera()
 
   def update_speed_limit(self, cp, cp_cam) -> float:
     speed_limit = 0
@@ -43,7 +45,10 @@ class CarStateExt(AdasDrvInterceptorCarState):
       if self.CP_SP.flags & HyundaiFlagsSP.SPEED_LIMIT_AVAILABLE:
         nav = cp.vl["Navi_HU"]["SpeedLim_Nav_Clu"]
       if self.CP_SP.flags & HyundaiFlagsSP.HAS_LKAS12:
-        cam = cp_cam.vl["LKAS12"]["CF_Lkas_TsrSpeed_Display_Clu"]
+        if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+          cam = cp.vl["LKAS12"]["CF_Lkas_TsrSpeed_Display_Clu"]
+        else:
+          cam = cp_cam.vl["LKAS12"]["CF_Lkas_TsrSpeed_Display_Clu"]
 
       speed_limit = cam if cam not in (0, 255) else nav
 
@@ -88,6 +93,10 @@ class CarStateExt(AdasDrvInterceptorCarState):
         ret.stockAeb = aeb_warning and aeb_braking
 
     ret_sp.speedLimit = self.update_speed_limit(cp, cp_cam) * speed_conv
+
+    if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+      camera_limit, ret_sp.naviCameraDistance = self.navi_camera.update(cp, ret.vEgo)
+      ret_sp.naviCameraLimit = camera_limit * speed_conv
 
   def update_canfd_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser],
                        speed_factor: float) -> None:
