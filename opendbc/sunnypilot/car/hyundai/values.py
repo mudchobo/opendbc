@@ -15,6 +15,7 @@ class HyundaiSafetyFlagsSP:
   HAS_LDA_BUTTON = 4
   NON_SCC = 8
   CCNC = 16
+  ADAS_DRV_ECU_INTERCEPTOR = 32
 
 
 class HyundaiFlagsSP(IntFlag):
@@ -34,3 +35,5 @@ class HyundaiFlagsSP(IntFlag):
   HAS_LKAS12 = 2 ** 10
   CCNC = 2 ** 11
   RADAR_210_21F = 2 ** 12  # CAN/CAN FD blended front radar tracks 0x210-0x21F in use (seen on A-CAN and HyundaiRadarTracks on)
+  ADAS_ECU_INTERCEPTOR = 2 ** 15
+  ALT_ROUTING = 2 ** 16
