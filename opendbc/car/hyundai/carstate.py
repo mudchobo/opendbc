@@ -337,7 +337,11 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     if CP.flags & HyundaiFlags.CANFD:
       return {**self.get_can_parsers_canfd(CP), **CarStateExt.get_parser(CP, CP_SP)}
 
+    pt_msgs = []
+    if CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+      pt_msgs.append(("NAVI_PROLONG", math.nan))  # only sent when something new lies ahead
+
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).ECAN if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 0),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_msgs, CanBus(CP).ECAN if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).CAM if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 2),
     }

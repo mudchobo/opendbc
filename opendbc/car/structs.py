@@ -166,3 +166,5 @@ class CarControlSP:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  naviCameraLimit: float = auto_field()  # m/s, 0 when the stock navigation warns of no speed camera
+  naviCameraDistance: float = auto_field()  # m to that camera, 0 once reached or when unknown
